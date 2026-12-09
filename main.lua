@@ -37,6 +37,9 @@ local ZoteroBrowser = Menu:extend{
 }
 
 
+-- Navigation history. Each entry is either a collection key (string) or a
+-- table { search = <query> } for search results ("All Items" is the empty
+-- query). The root view is implied when the history is empty.
 function ZoteroBrowser:init()
     Menu.init(self)
     self.paths = {}
@@ -44,7 +47,6 @@ end
 
 -- Show search input
 function ZoteroBrowser:onLeftButtonTap()
-    table.insert(self.paths, "search")
     local search_query_dialog
     search_query_dialog = InputDialog:new{
         title = _("Search Zotero titles"),
@@ -64,8 +66,10 @@ function ZoteroBrowser:onLeftButtonTap()
                     text = _("Search"),
                     is_enter_default = true,
                     callback = function()
+                        local query = search_query_dialog:getInputText()
                         UIManager:close(search_query_dialog)
-                        self:displaySearchResults(search_query_dialog:getInputText())
+                        table.insert(self.paths, { search = query })
+                        self:displaySearchResults(query)
                     end,
                 },
             }
@@ -78,10 +82,13 @@ end
 
 function ZoteroBrowser:onReturn()
     table.remove(self.paths, #self.paths)
-    if #self.paths == 0 then
+    local current = self.paths[#self.paths]
+    if current == nil then
         self:displayCollection(nil)
+    elseif type(current) == "table" then
+        self:displaySearchResults(current.search)
     else
-        self:displayCollection(self.paths[#self.paths])
+        self:displayCollection(current)
     end
     return true
 end
@@ -92,7 +99,7 @@ function ZoteroBrowser:onMenuSelect(item)
         table.insert(self.paths, item.key)
         self:displayCollection(item.key)
     elseif item.wildcard_collection ~= nil then
-        table.insert(self.paths, "root")
+        table.insert(self.paths, { search = "" })
         self:displaySearchResults("")
     elseif item.is_label ~= nil then
         -- nop
@@ -105,8 +112,9 @@ function ZoteroBrowser:onMenuSelect(item)
         UIManager:scheduleIn(0.05, function()
             local full_path, e = ZoteroAPI.downloadAndGetPath(item.key)
             if e ~= nil then
+                UIManager:close(self.download_dialog)
                 local b = InfoMessage:new{
-                    text = _("Could not open file.") .. e,
+                    text = _("Could not open file.") .. " " .. e,
                     timeout = 5,
                     icon = "notice-warning"
                 }

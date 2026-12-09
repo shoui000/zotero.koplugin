@@ -59,6 +59,59 @@ local function file_slurp(path)
     return content
 end
 
+-- Escape all Lua pattern magic characters so the string matches literally.
+local function escape_pattern(s)
+    return (s:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
+end
+
+-- Quote a string for safe use as a single POSIX shell argument.
+local function shell_quote(s)
+    return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+-- Zotero keys are 8 characters from [A-Z0-9]. Anything else must not end up
+-- in a file path or shell command.
+local function is_valid_key(key)
+    return type(key) == "string" and key:match("^[%w]+$") ~= nil
+end
+
+-- Reject file names that could escape the storage directory.
+local function is_safe_filename(name)
+    return type(name) == "string"
+        and name ~= ""
+        and name ~= "."
+        and name ~= ".."
+        and not name:find("[/\\%z]")
+end
+
+-- os.execute returns true/nil on Lua 5.2+, but a numeric exit status on
+-- Lua 5.1/LuaJIT (which KOReader uses). Normalize to a boolean.
+local function execute_succeeded(...)
+    local first = ...
+    if type(first) == "number" then
+        return first == 0
+    end
+    return first == true
+end
+
+-- Remove a file if it exists, ignoring errors.
+local function remove_quietly(path)
+    if path ~= nil and file_exists(path) then
+        os.remove(path)
+    end
+end
+
+-- Close a file handle unless the ltn12 sink already closed it.
+local function close_quietly(f)
+    if f ~= nil and io.type(f) == "file" then
+        f:close()
+    end
+end
+
+API._escape_pattern = escape_pattern
+API._is_safe_filename = is_safe_filename
+API._execute_succeeded = execute_succeeded
+
 function API.cutDecimalPlaces(x, num_places)
     local fac = 10^num_places
     return math.floor(x * fac) / fac
@@ -159,13 +212,18 @@ function API.checkWebDAV()
         headers = headers
     }
 
-    if c == 200 or c == 207 then
+    if b == nil then
+        -- On network errors, the second return value is the error message
+        return "Could not reach server: " .. tostring(c)
+    elseif c == 200 or c == 207 then
         return nil
-    elseif c == 400 or c == 401 then
+    elseif c == 400 or c == 401 or c == 403 then
         return "Reached server, but access forbidden. Check username and password."
+    elseif c == 404 then
+        return "Server responded with 404 Not Found. Check the URL."
     end
 
-
+    return "Server responded with unexpected status code " .. tostring(c)
 end
 
 -- List of zotero items that need to be synced to the server.  Items that are
@@ -240,7 +298,7 @@ end
 
 function API.verifyResponse(r, c)
     if r ~= 1 then
-        return ("Error: " .. c)
+        return ("Error: " .. tostring(c))
     elseif c ~= 200 then
         return ("Error: API responded with status code " .. c)
     end
@@ -297,10 +355,10 @@ function API.fetchCollectionPaginated(collection_url, headers, callback)
             sink = ltn12.sink.table(page_data)
         }
 
-        library_version = h["last-modified-version"]
-
         local e = API.verifyResponse(r, c)
         if e ~= nil then return nil, e end
+
+        library_version = h["last-modified-version"]
 
         local content = table.concat(page_data, "")
         local ok, result = pcall(JSON.decode, content)
@@ -344,20 +402,58 @@ function API.getHeaders(api_key)
     }
 end
 
+-- Fetch the keys of objects that were permanently deleted (not just moved to
+-- the trash) since the given library version.
+-- Returns a table with (among others) "items" and "collections" arrays, or
+-- nil and an error message.
+function API.fetchDeleted(user_id, since, headers)
+    local url = ("https://api.zotero.org/users/%s/deleted?since=%s"):format(user_id, since)
+    local body = {}
+    local r, c = http.request {
+        method = "GET",
+        url = url,
+        headers = headers,
+        sink = ltn12.sink.table(body)
+    }
+
+    local e = API.verifyResponse(r, c)
+    if e ~= nil then return nil, e end
+
+    local ok, result = pcall(JSON.decode, table.concat(body, ""))
+    if not ok or type(result) ~= "table" then
+        return nil, "Error: failed to parse JSON in response"
+    end
+
+    return result, nil
+end
+
 function API.syncAllItems()
     local since = API.getLibraryVersion()
 
     local e, api_key, user_id = API.ensureKeyAndID()
     if e ~= nil then return e end
-    print(e, api_key, user_id)
 
     local headers = API.getHeaders(api_key)
     local items_url = ("https://api.zotero.org/users/%s/items?since=%s&includeTrashed=true"):format(user_id, since)
     local collections_url = ("https://api.zotero.org/users/%s/collections?since=%s&includeTrashed=true"):format(user_id, since)
 
-    -- Sync library items
     local items = API.getItems()
-    print("loaded items: " .. #items)
+    local collections = API.getCollections()
+
+    -- Remove objects that were permanently deleted on the server. This is only
+    -- needed for incremental syncs, a full sync starts from an empty cache.
+    if (tonumber(since) or 0) > 0 then
+        local deleted, e = API.fetchDeleted(user_id, since, headers)
+        if e ~= nil then return e end
+        for _, key in ipairs(deleted.items or {}) do
+            items[key] = nil
+        end
+        for _, key in ipairs(deleted.collections or {}) do
+            collections[key] = nil
+        end
+    end
+
+    -- Sync library items
     local r, e = API.fetchCollectionPaginated(items_url, headers, function(partial_entries)
         print("Received callback, processing entries: " .. #partial_entries)
         for i = 1, #partial_entries do
@@ -378,7 +474,6 @@ function API.syncAllItems()
     API.setItems(items)
 
     -- Sync library collections
-    local collections = API.getCollections()
     local r, e = API.fetchCollectionPaginated(collections_url, headers, function(partial_entries)
         print("Received callback, processing entries: " .. #partial_entries)
         for i = 1, #partial_entries do
@@ -411,17 +506,18 @@ function API.getDirAndPath(attachmentKey)
     local items = API.getItems()
     local attachment = items[attachmentKey]
 
-    if attachment == nil then
+    if attachment == nil or attachment.data == nil then
         return nil, nil
     end
 
-    local targetDir = API.storage_dir .. "/"
-    if attachment.data.parentItem ~= nil then
-        targetDir = targetDir .. attachment.data.parentItem
-    else
-        targetDir = targetDir .. attachmentKey
+    local dirKey = attachment.data.parentItem or attachmentKey
+    local filename = attachment.data.filename
+    if not is_valid_key(dirKey) or not is_safe_filename(filename) then
+        return nil, nil
     end
-    local targetPath = targetDir .. "/" .. attachment.data.filename
+
+    local targetDir = API.storage_dir .. "/" .. dirKey
+    local targetPath = targetDir .. "/" .. filename
 
     return targetDir, targetPath
 end
@@ -454,7 +550,14 @@ function API.downloadAndGetPath(key, download_callback)
 
     local attachment = item
 
+    if not is_valid_key(key) then
+        return nil, "Error: invalid item key"
+    end
+
     local targetDir, targetPath = API.getDirAndPath(key)
+    if targetDir == nil then
+        return nil, "Error: attachment has a missing or invalid file name"
+    end
     lfs.mkdir(targetDir)
 
     local local_version = tonumber(file_slurp(targetDir .. "/version"))
@@ -474,15 +577,34 @@ function API.downloadAndGetPath(key, download_callback)
         local url = "https://api.zotero.org/users/" .. API.getUserID() .. "/items/" .. key .. "/file"
         print("Fetching " .. url)
 
+        -- Download to a temporary file first so a failed request does not
+        -- leave an error page where the document should be.
+        local partPath = targetPath .. ".part"
+        local f = io.open(partPath, "wb")
+        if f == nil then
+            return nil, "Error: could not open " .. partPath .. " for writing"
+        end
+
         local r, c, h = http.request {
             url = url,
             headers = API.getHeaders(api_key),
             redirect = true,
-            sink = ltn12.sink.file(io.open(targetPath, "wb"))
+            sink = ltn12.sink.file(f)
         }
+        close_quietly(f)
 
         local e = API.verifyResponse(r, c)
-        if e ~= nil then return nil, e end
+        if e ~= nil then
+            remove_quietly(partPath)
+            return nil, e
+        end
+
+        remove_quietly(targetPath)
+        local ok, rename_err = os.rename(partPath, targetPath)
+        if not ok then
+            remove_quietly(partPath)
+            return nil, "Error: could not move downloaded file: " .. tostring(rename_err)
+        end
     end
 
     local versionFile = io.open(targetDir .. "/version", "w")
@@ -503,29 +625,43 @@ function API.downloadWebDAV(key, targetDir, targetPath)
     local headers = API.getWebDAVHeaders()
     local zipPath = targetDir .. "/" .. key .. ".zip"
     print("Fetching URL " .. url)
+    local f = io.open(zipPath, "wb")
+    if f == nil then
+        return nil, "Could not open " .. zipPath .. " for writing"
+    end
+
     local r, c, h = http.request {
         method = "GET",
         url = url,
         headers = headers,
         redirect = true,
-        sink = ltn12.sink.file(io.open(zipPath, "wb"))
+        sink = ltn12.sink.file(f)
     }
+    close_quietly(f)
 
-    if c ~= 200 then
-        return nil, "Download failed with status code " .. c
+    if r == nil then
+        remove_quietly(zipPath)
+        return nil, "Download failed: " .. tostring(c)
+    elseif c ~= 200 then
+        remove_quietly(zipPath)
+        return nil, "Download failed with status code " .. tostring(c)
     end
 
     -- Zotero WebDAV storage packs documents inside a zipfile
-    local zip_cmd = "unzip -qq '" .. zipPath .. "' -d '" .. targetDir .. "'"
+    local zip_cmd = "unzip -qq -o " .. shell_quote(zipPath) .. " -d " .. shell_quote(targetDir)
     print("Unzipping with " .. zip_cmd)
-    local zip_result = os.execute(zip_cmd)
-    if zip_result then
-        return targetPath
-    else
+    local unzipped = execute_succeeded(os.execute(zip_cmd))
+    remove_quietly(zipPath)
+
+    if not unzipped then
         return nil, "Unzipping failed"
     end
 
-    local remove_result = os.remove(zipPath)
+    if not file_exists(targetPath) then
+        return nil, "Unzipping succeeded, but the expected file was not found in the archive"
+    end
+
+    return targetPath
 end
 
 function API.getWebDAVHeaders()
@@ -535,6 +671,18 @@ function API.getWebDAVHeaders()
     return {
         ["Authorization"] = "Basic " .. sha2.bin_to_base64(user .. ":" .. pass)
     }
+end
+
+-- Display name for an attachment whose parent item is known.
+local function parent_display_name(parentItem)
+    local author = (parentItem.meta and parentItem.meta.creatorSummary) or "Unknown"
+    local title = (parentItem.data and parentItem.data.title) or "Untitled"
+    return author .. " - " .. title
+end
+
+-- Display name for a standalone attachment (without parent item).
+local function standalone_display_name(item, key)
+    return item.data.title or item.data.filename or key
 end
 
 -- Return a table of entries of a collection.
@@ -549,11 +697,12 @@ function API.displayCollection(key)
     -- Get list of collections
     local collections = API.getCollections()
     for k, collection in pairs(collections) do
-        if (key == nil and collection.data.parentCollection == false) or
-            (key ~= nil and collection.data.parentCollection == key) then
+        if collection.data ~= nil and (
+            (key == nil and collection.data.parentCollection == false) or
+            (key ~= nil and collection.data.parentCollection == key)) then
             table.insert(result, {
                 ["key"] = k,
-                ["text"] = collection.data.name .. "/",
+                ["text"] = (collection.data.name or k) .. "/",
                 ["collection"] = true
             })
         end
@@ -570,20 +719,19 @@ function API.displayCollection(key)
     local collectionItems = {}
 
     for k, item in pairs(items) do
-        if item.data.itemType == "attachment"
+        if item.data ~= nil and item.data.itemType == "attachment"
             and table_contains(SUPPORTED_MEDIA_TYPES, item.data.contentType ) then
 
             if item.data.parentItem ~= nil then
                 -- if we have a parent item, check whether it belongs to the collection
                 -- we search for
                 local parentItem = items[item.data.parentItem]
-                if parentItem ~= nil and table_contains(parentItem.data.collections, key) then
-                    local author = parentItem.meta.creatorSummary or "Unknown"
-                    local name = author .. " - " .. parentItem.data.title
-
+                if parentItem ~= nil and parentItem.data ~= nil
+                    and parentItem.data.collections ~= nil
+                    and table_contains(parentItem.data.collections, key) then
                     table.insert(collectionItems, {
                         ["key"] = k,
-                        ["text"] = name
+                        ["text"] = parent_display_name(parentItem)
                     })
                 end
             else
@@ -592,7 +740,7 @@ function API.displayCollection(key)
                     and table_contains(item.data.collections, key) then
                     table.insert(collectionItems, {
                         ["key"] = k,
-                        ["text"] = item.data.title
+                        ["text"] = standalone_display_name(item, k)
                     })
                 end
             end
@@ -605,21 +753,27 @@ function API.displayCollection(key)
 end
 
 function API.displaySearchResults(query)
+    query = query or ""
     print("displaySearchResults for " .. query)
-    local queryRegex = ".*" .. string.gsub(string.lower(query), " ", ".*") .. ".*"
+    -- Every word of the query must appear, in order. Words are escaped so that
+    -- characters like "+", "(" or "%" are matched literally.
+    local words = {}
+    for word in string.gmatch(string.lower(query), "%S+") do
+        table.insert(words, escape_pattern(word))
+    end
+    local queryRegex = table.concat(words, ".*")
     print("Searching for " .. queryRegex)
     -- Careful: linear search. Can be optimized quite a bit!
     local items = API.getItems()
     local results = {}
 
     for k, item in pairs(items) do
-        if item.data.itemType == "attachment"
+        if item.data ~= nil and item.data.itemType == "attachment"
             and table_contains(SUPPORTED_MEDIA_TYPES, item.data.contentType ) then
             if item.data.parentItem ~= nil and items[item.data.parentItem] ~= nil then
                 local parentItem = items[item.data.parentItem]
-                if parentItem ~= nil then
-                    local author = parentItem.meta.creatorSummary or "Unknown"
-                    local name = author .. " - " .. parentItem.data.title
+                if parentItem.data ~= nil then
+                    local name = parent_display_name(parentItem)
 
                     if parentItem.data.DOI ~= nil and parentItem.data.DOI ~= "" then
                         name = name .. " - " .. parentItem.data.DOI
@@ -632,9 +786,9 @@ function API.displaySearchResults(query)
                         })
                     end
                 end
-            elseif item.data ~= nil and item.data.title ~= nil then
+            else
                 -- item does not have metadata header, match against title directly
-                local title = item.data.title
+                local title = standalone_display_name(item, k)
                 if string.match(string.lower(title), queryRegex) then
                         table.insert(results, {
                             ["key"] = k,
