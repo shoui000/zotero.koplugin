@@ -18,7 +18,7 @@ This addon for [KOReader](https://github.com/koreader/koreader) allows you to vi
 
 
 ## Installation Guide
-1. Copy the files in this repository to `<KOReader>/plugins/zotero.koplugin`
+1. Download `zotero.koplugin-<version>.zip` from the [Releases](../../releases) page, extract it and copy the resulting `zotero.koplugin` folder to `<KOReader>/plugins/` (on a Kindle: `/mnt/us/koreader/plugins/zotero.koplugin`). Alternatively, build the archive yourself with `scripts/package.sh`, or copy `_meta.lua`, `main.lua` and `zoteroapi.lua` to `<KOReader>/plugins/zotero.koplugin` manually.
 2. Obtain an API token for your account by generating a new key in your [Zotero Settings](https://www.zotero.org/settings/keys). Note the userID and the private key.
 3. Set your credentials for Zotero either directly in KOReader or edit the configuration file as described [below](#manual-configuration).
 
